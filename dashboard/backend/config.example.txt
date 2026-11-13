@@ -1,0 +1,18 @@
+RetailPulse dashboard API - configuration example (no credentials are stored anywhere)
+
+The API asks for the connection details when it starts:
+    MySQL host       [localhost]
+    MySQL port       [3306]
+    MySQL user name  [root]
+    MySQL password   (typed hidden; never saved, logged or sent to the browser)
+
+Command-line options of  py dashboard/backend/run_api.py :
+    --database retail_dw_test        database to show (fixed for the session; default retail_dw_test)
+    --port 8000                      API port on 127.0.0.1
+    --status-file logs/pipeline_status.json
+                                     file written by:  py Mesh-Join/main.py --status-file logs/pipeline_status.json
+    --analytics-ttl 300              seconds before the cached OLAP results are recomputed
+    --verify-protected               read-only row-count snapshots of the four project databases
+
+Frontend (dashboard/frontend): set the environment variable RETAILPULSE_API only if the API runs on
+another port, e.g.  $env:RETAILPULSE_API = "http://127.0.0.1:8001"

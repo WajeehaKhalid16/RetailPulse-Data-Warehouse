@@ -45,6 +45,12 @@ def parse_run_options(argv=None):
     p.add_argument("--hour-seconds", dest="hour_seconds", type=float, default=cfg.SIMULATED_HOUR_SECONDS,
                    help="real seconds in one simulated hour (default 60)")
     p.add_argument("--mode", choices=SPEED_MODES, default="peak", help="arrival mode at start (default peak)")
+    p.add_argument("--live-cache", dest="live_cache", action="store_true",
+                   help="Section 16 bonus: Live results wait in Live_Cache and are copied into Fact_Sales "
+                        "during non-peak mode (default: off, Live results go straight into Fact_Sales)")
+    p.add_argument("--status-file", dest="status_file", default=None, metavar="PATH",
+                   help="optional monitoring: write the pipeline status as JSON to PATH every 2 seconds "
+                        "(for the read-only dashboard). Default: off; processing is not affected")
     args = p.parse_args(argv)
     for name in ("peak", "non_peak", "hour_seconds"):
         value = getattr(args, name)
@@ -135,8 +141,15 @@ class RunControl:
             f"stream buffer   : {buf.get('total', 0):,} / {buf.get('capacity', cfg.STREAM_BUFFER_LIMIT):,} "
             f"(online {buf.get('online', 0):,}, periodic {buf.get('periodic', 0):,}, recovered {buf.get('recovered', 0):,})",
             f"transactions in H: {snap.get('records_in_h', 0):,}",
-            f"still on shed disk: {snap.get('shed_pending', 0):,}",
+            f"still on shed disk: {snap.get('shed_pending', 0):,} (shed rows waiting for recovery)",
         ]
+        if snap.get("facts_in_dw") is not None:
+            lines.append(f"facts in Fact_Sales: {snap['facts_in_dw']:,}")
+        if snap.get("live_cache"):
+            lines.append(f"Live rows waiting in Live_Cache: {snap.get('cache_pending', 0):,} "
+                         f"(copied to Fact_Sales in non-peak mode)")
+        if snap.get("periodic_waiting_on_disk") is not None:
+            lines.append(f"periodic rows not yet released (waiting on disk): {snap['periodic_waiting_on_disk']:,}")
         if snap:
             lines.append(f"progress        : online sent {snap.get('online_sent', 0):,} | periodic groups released "
                          f"{snap.get('groups_released', 0)}/48 | facts loaded {snap.get('facts_loaded', 0):,} | "

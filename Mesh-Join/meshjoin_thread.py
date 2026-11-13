@@ -18,6 +18,15 @@ One loop iteration:
 Only one submitted periodic group is held at a time (no second large queue): PeriodicThread waits
 until the previous group has been fully admitted or shed before it can submit the next one.
 
+Section 16 bonus (only with live_cache=True, i.e. main.py --live-cache):
+  * completed Live (online) records go to Live_Cache (DWLoader.load(..., target="cache")); periodic and
+    recovered records still go straight into Fact_Sales;
+  * in NON-PEAK mode every loop pass copies one batch (500) of cached rows into Fact_Sales and deletes
+    them in one transaction - independent of new input, so the cache keeps emptying even when the
+    online file is finished, all groups are done and the buffer is empty;
+  * never during peak mode and never while draining for quit: cached rows stay in MySQL for the next
+    non-peak period.
+
 Quit (drain): producers are stopped first; then this thread admits the rest of any submitted
 group (no shedding while draining), runs MESHJOIN until the buffer and H are empty, loads
 everything, and ends. Shed rows still on disk stay there for the next run.
@@ -26,7 +35,8 @@ everything, and ends. Shed rows still on disk stay there for the next run.
 import threading
 from collections import deque
 
-from dw_loader import LoadError
+import config as cfg
+from dw_loader import FLUSH_BATCH, LoadError
 from load_shedding import may_recover, should_shed
 from run_control import RealClock
 from stream_buffer import PERIODIC_LANE, RECOVERED_LANE
@@ -34,7 +44,7 @@ from stream_buffer import PERIODIC_LANE, RECOVERED_LANE
 
 class MeshJoinThread(threading.Thread):
     def __init__(self, control, buffer, join, loader, shed_store, clock=None, idle_wait=0.05,
-                 load_attempts=3, retry_wait=1.0):
+                 load_attempts=3, retry_wait=1.0, live_cache=False, flush_batch=FLUSH_BATCH):
         super().__init__(name="MeshJoinThread", daemon=True)
         self.control, self.buffer, self.mesh = control, buffer, join  # not 'self.join': that is Thread.join()
         self.loader, self.shed_store = loader, shed_store
@@ -50,8 +60,12 @@ class MeshJoinThread(threading.Thread):
         self.error = None
         self.done = threading.Event()
         self.stats = {"periodic_admitted": 0, "shed_peak": 0, "recovered_admitted": 0, "recovered_loaded": 0,
-                      "facts_loaded": 0, "already_loaded": 0, "unmatched": 0, "load_retries": 0}
+                      "facts_loaded": 0, "already_loaded": 0, "unmatched": 0, "load_retries": 0,
+                      "cache_inserted": 0, "cache_flushed": 0, "cache_flush_batches": 0}
         self.shed_pending = shed_store.pending_count()
+        self.live_cache, self.flush_batch = live_cache, flush_batch
+        self.cache_pending = loader.cache_pending() if live_cache else 0      # rows left by an earlier run
+        self.facts_at_start = loader.fact_count() if live_cache else None
         self._publish()
 
     # ------------------------------------------------------------ called by PeriodicThread / startup
@@ -101,16 +115,32 @@ class MeshJoinThread(threading.Thread):
                 self._slot.notify_all()
         return bool(moved or shed)
 
-    def _load(self, records):
+    def _retry(self, action):
         for attempt in range(1, self.load_attempts + 1):
             try:
-                result = self.loader.load(records)
-                break
+                return action()
             except LoadError:
                 if attempt == self.load_attempts:
                     raise
                 self.stats["load_retries"] += 1
                 self.clock.sleep(self.retry_wait)
+
+    def _load(self, records):
+        if self.live_cache:                                  # Section 16 bonus: Live results -> Live_Cache
+            live = [r for r in records if r.sales_mode == cfg.ONLINE]
+            direct = [r for r in records if r.sales_mode != cfg.ONLINE]
+        else:
+            live, direct = [], records                       # unchanged path: everything -> Fact_Sales
+        if direct:
+            self._load_direct(direct)
+        if live:
+            result = self._retry(lambda: self.loader.load(live, target="cache"))
+            self.stats["cache_inserted"] += result["cache_inserted"]
+            self.stats["already_loaded"] += result["already_loaded"]
+            self.cache_pending += result["cache_inserted"]
+
+    def _load_direct(self, records):
+        result = self._retry(lambda: self.loader.load(records))
         self.stats["facts_loaded"] += result["facts_inserted"]
         self.stats["already_loaded"] += result["already_loaded"]
         done_recovered = [r.source_record_id for r in records if r.source_record_id in self._recovering]
@@ -119,6 +149,21 @@ class MeshJoinThread(threading.Thread):
             self._recovering.difference_update(done_recovered)
             self.stats["recovered_loaded"] += len(done_recovered)
             self.shed_pending -= len(done_recovered)
+
+    def _flush(self):
+        """Section 16 bonus: in non-peak mode copy one batch of cached Live rows into Fact_Sales."""
+        if not self.live_cache or self._draining.is_set() or self.control.speed_mode != "non-peak":
+            return False
+        if self.cache_pending <= 0:
+            return False
+        result = self._retry(lambda: self.loader.flush_cache(self.flush_batch))
+        self.stats["cache_flushed"] += result["copied"]
+        self.stats["cache_flush_batches"] += 1
+        if result["deleted"] == 0 or result["deleted"] > self.cache_pending:
+            self.cache_pending = self.loader.cache_pending()     # resynchronise with the table
+            return result["deleted"] > 0
+        self.cache_pending -= result["deleted"]
+        return True
 
     def _recover(self):
         if not may_recover(self.control.recovery_allowed(), self.periodic_waiting(), self._draining.is_set()):
@@ -151,6 +196,7 @@ class MeshJoinThread(threading.Thread):
             self.loader.log_unmatched(unmatched)
             self.mesh.unmatched.clear()
             self.stats["unmatched"] += len(unmatched)
+        busy = self._flush() or busy                 # Live rows before recovered (shed) rows
         busy = self._recover() or busy
         self._publish()
         return busy
@@ -178,7 +224,10 @@ class MeshJoinThread(threading.Thread):
     def _publish(self):
         c = self.mesh.counts()
         snap = dict(self.stats, records_in_h=c["records_in_h"], rounds=c["round"], shed_pending=self.shed_pending,
-                    entered_h=c["entered_h"], recovering=len(self._recovering), error=self.error)
+                    entered_h=c["entered_h"], recovering=len(self._recovering), error=self.error,
+                    live_cache=self.live_cache, cache_pending=self.cache_pending,
+                    facts_in_dw=None if self.facts_at_start is None else
+                    self.facts_at_start + self.stats["facts_loaded"] + self.stats["cache_flushed"])
         with self._snapshot_lock:
             self._snapshot = snap
 

@@ -18,10 +18,12 @@ USE retail_dw;
 
 -- ---------------------------------------------------------------------
 -- STEP 1: remove any old copy (view first, then tables in FK order:
---         the fact table refers to the dimensions, so it goes first)
+--         the fact table and the bonus Live_Cache refer to the dimensions,
+--         so they go first)
 -- ---------------------------------------------------------------------
 DROP VIEW  IF EXISTS STORE_QUARTERLY_SALES;
 DROP TABLE IF EXISTS Fact_Sales;
+DROP TABLE IF EXISTS Live_Cache;
 DROP TABLE IF EXISTS Dim_Customer;
 DROP TABLE IF EXISTS Dim_Product;
 DROP TABLE IF EXISTS Dim_Supplier;
@@ -154,6 +156,44 @@ CREATE TABLE Fact_Sales (
 ) ENGINE = InnoDB;
 
 CREATE INDEX ix_fact_transaction ON Fact_Sales (transaction_id);
+
+-- =====================================================================
+-- SECTION 16 BONUS: Live_Cache (used only when main.py runs with --live-cache)
+-- A Live (online) result waits here after both MESHJOIN passes, with its
+-- surrogate keys already resolved, and is copied into Fact_Sales during a
+-- non-peak period; the copied rows are deleted in the same transaction.
+-- Periodic results never enter this table (CHECK constraints below).
+-- source_record_id is UNIQUE here and in Fact_Sales, so a source row can be
+-- in the DW only once.
+-- =====================================================================
+CREATE TABLE Live_Cache (
+    cache_id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    source_record_id VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    transaction_id   VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    customer_key     INT UNSIGNED      NOT NULL,
+    product_key      INT UNSIGNED      NOT NULL,
+    supplier_key     SMALLINT UNSIGNED NOT NULL,
+    store_key        SMALLINT UNSIGNED NOT NULL,
+    time_key         INT UNSIGNED      NOT NULL,
+    quantity         INT UNSIGNED      NOT NULL,
+    revenue          DECIMAL(14, 3)    NOT NULL,
+    sales_mode       VARCHAR(8)  NOT NULL,
+    processing_mode  VARCHAR(14) NOT NULL,
+    cached_at        DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    CONSTRAINT pk_live_cache PRIMARY KEY (cache_id),
+    CONSTRAINT uq_cache_source_record UNIQUE (source_record_id),
+    CONSTRAINT fk_cache_customer FOREIGN KEY (customer_key) REFERENCES Dim_Customer (customer_key),
+    CONSTRAINT fk_cache_product  FOREIGN KEY (product_key)  REFERENCES Dim_Product  (product_key),
+    CONSTRAINT fk_cache_supplier FOREIGN KEY (supplier_key) REFERENCES Dim_Supplier (supplier_key),
+    CONSTRAINT fk_cache_store    FOREIGN KEY (store_key)    REFERENCES Dim_Store    (store_key),
+    CONSTRAINT fk_cache_time     FOREIGN KEY (time_key)     REFERENCES Dim_Time     (time_key),
+    CONSTRAINT ck_cache_quantity   CHECK (quantity > 0),
+    CONSTRAINT ck_cache_revenue    CHECK (revenue > 0),
+    CONSTRAINT ck_cache_sales_mode CHECK (sales_mode = 'Online'),
+    CONSTRAINT ck_cache_processing CHECK (processing_mode = 'NEAR_REAL_TIME')
+) ENGINE = InnoDB;
+
+CREATE INDEX ix_cache_transaction ON Live_Cache (transaction_id);
 
 -- =====================================================================
 -- WORKING TABLES (not part of the star; used by the ETL program)

@@ -35,8 +35,13 @@ release itself is done by PeriodicThread in Phase 7).
 Unmatched records (no master-data tuple found) are never loaded; log_unmatched() appends them to
 logs/unmatched_records.csv.
 
-No threads, load shedding, recovery or commands here (Phase 7/8). No Section 16 cache table:
-online results go straight into Fact_Sales.
+No threads, load shedding, recovery or commands here (Phase 7/8).
+
+Section 16 bonus (only when the program runs with --live-cache): load(records, target="cache") writes
+Live (online) results into Live_Cache instead of Fact_Sales - same checks, same dimension handling,
+surrogate keys already resolved. flush_cache() later copies up to 500 cached rows into Fact_Sales and
+deletes exactly those rows in ONE transaction. Without --live-cache nothing here changes: load(records)
+inserts into Fact_Sales as before.
 """
 
 import csv
@@ -68,6 +73,8 @@ DIMENSIONS = {
     "supplier": ("Dim_Supplier", "supplier_key", "supplier_id", ["supplier_name"]),
     "store": ("Dim_Store", "store_key", "store_id", ["store_name", "city"]),
 }
+CACHE_TABLE = "Live_Cache"
+FLUSH_BATCH = 500                    # cached rows copied per transaction (Section 16 bonus)
 FACT_COLUMNS = ["source_record_id", "transaction_id", "customer_key", "product_key", "supplier_key",
                 "store_key", "time_key", "quantity", "revenue", "sales_mode", "processing_mode"]
 
@@ -160,8 +167,9 @@ def _chunks(values):
 class MySQLWarehouse:
     """All SQL used by the loader. Every value is passed as a %s parameter."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, include_cache=False):
         self.conn = conn
+        self.include_cache = include_cache   # True only with --live-cache (the table must exist)
 
     def _rows(self, sql, params):
         cur = self.conn.cursor()
@@ -194,6 +202,9 @@ class MySQLWarehouse:
             marks = ", ".join(["%s"] * len(part))
             found.update((sid, tid) for sid, tid in self._rows(
                 f"SELECT source_record_id, transaction_id FROM Fact_Sales WHERE source_record_id IN ({marks})", part))
+            if self.include_cache:          # a row waiting in Live_Cache must not be loaded again
+                found.update((sid, tid) for sid, tid in self._rows(
+                    f"SELECT source_record_id, transaction_id FROM {CACHE_TABLE} WHERE source_record_id IN ({marks})", part))
         return found
 
     def find_dimension(self, dim, business_keys):
@@ -232,11 +243,61 @@ class MySQLWarehouse:
         finally:
             cur.close()
 
-    def insert_facts(self, rows):
+    def insert_facts(self, rows, table="Fact_Sales"):
+        if table not in ("Fact_Sales", CACHE_TABLE):
+            raise ValueError(f"unknown target table {table!r}")
         cur = self.conn.cursor()
         try:
-            cur.executemany(f"INSERT INTO Fact_Sales ({', '.join(FACT_COLUMNS)}) "
+            cur.executemany(f"INSERT INTO {table} ({', '.join(FACT_COLUMNS)}) "
                             f"VALUES ({', '.join(['%s'] * len(FACT_COLUMNS))})", rows)
+        finally:
+            cur.close()
+
+    # ------------------------------------------------------------ Section 16 bonus: Live_Cache
+    def count(self, table):
+        if table not in ("Fact_Sales", CACHE_TABLE):
+            raise ValueError(f"unknown table {table!r}")
+        self.conn.rollback()                      # fresh snapshot (REPEATABLE READ)
+        return self._rows(f"SELECT COUNT(*) FROM {table}", ())[0][0]
+
+    def _select_flush_ids(self, cur, limit):
+        cur.execute(f"SELECT cache_id FROM {CACHE_TABLE} ORDER BY cache_id LIMIT %s FOR UPDATE", (limit,))
+        return [r[0] for r in cur.fetchall()]
+
+    def _copy_ids(self, cur, ids):
+        cols = ", ".join(FACT_COLUMNS)
+        marks = ", ".join(["%s"] * len(ids))
+        cur.execute(f"INSERT INTO Fact_Sales ({cols}) SELECT {cols} FROM {CACHE_TABLE} c "
+                    f"WHERE c.cache_id IN ({marks}) AND NOT EXISTS "
+                    f"(SELECT 1 FROM Fact_Sales f WHERE f.source_record_id = c.source_record_id)", ids)
+        return cur.rowcount
+
+    def _delete_ids(self, cur, ids):
+        cur.execute(f"DELETE FROM {CACHE_TABLE} WHERE cache_id IN ({', '.join(['%s'] * len(ids))})", ids)
+        return cur.rowcount
+
+    def flush_live_cache(self, limit=FLUSH_BATCH):
+        """
+        ONE transaction: lock the oldest `limit` cached rows, copy those not yet in Fact_Sales, delete
+        exactly the locked rows, commit. Any error -> rollback: cache and Fact_Sales stay as they were.
+        Returns (rows selected, rows copied into Fact_Sales, rows deleted from the cache).
+        """
+        cur = self.conn.cursor()
+        try:
+            self.conn.rollback()
+            ids = self._select_flush_ids(cur, limit)
+            if not ids:
+                self.conn.rollback()
+                return 0, 0, 0
+            copied = self._copy_ids(cur, ids)
+            deleted = self._delete_ids(cur, ids)
+            if deleted != len(ids):
+                raise RuntimeError(f"deleted {deleted} cached rows, expected {len(ids)}")
+            self.conn.commit()
+            return len(ids), copied, deleted
+        except Exception:
+            self.conn.rollback()
+            raise
         finally:
             cur.close()
 
@@ -249,13 +310,27 @@ class DWLoader:
         self.cache = {dim: {} for dim in DIMENSIONS}    # business key -> surrogate key (committed rows only)
         self.time_cache = set()                          # time_keys known to exist (committed)
         self.totals = {"batches": 0, "facts_inserted": 0, "already_loaded": 0, "unmatched_logged": 0,
-                       "dimension_rows_inserted": {d: 0 for d in list(DIMENSIONS) + ["time"]}}
+                       "dimension_rows_inserted": {d: 0 for d in list(DIMENSIONS) + ["time"]},
+                       "cache_inserted": 0, "cache_flushed": 0, "cache_deleted": 0}
 
-    def load(self, records):
-        """Load one batch in ONE transaction. Raises LoadError (batch rolled back) on any problem."""
+    def load(self, records, target="fact"):
+        """
+        Load one batch in ONE transaction. Raises LoadError (batch rolled back) on any problem.
+        target="fact": into Fact_Sales (the normal path). target="cache" (Section 16 bonus): Live
+        (Online / NEAR_REAL_TIME) records only, into Live_Cache.
+        """
         records = list(records)
+        if target not in ("fact", "cache"):
+            raise LoadError(f"unknown load target {target!r}")
+        if target == "cache":
+            if not getattr(self.wh, "include_cache", False):
+                raise LoadError("Live_Cache is not enabled for this warehouse (run with --live-cache)")
+            not_live = [r.source_record_id for r in records
+                        if (r.sales_mode, r.processing_mode) != (cfg.ONLINE, cfg.PROCESSING_NEAR_REAL_TIME)]
+            if not_live:
+                raise LoadError(f"only Live (online) records may enter Live_Cache, e.g. {not_live[:3]}")
         if not records:
-            return {"facts_inserted": 0, "already_loaded": 0}
+            return {"facts_inserted": 0, "already_loaded": 0, **({"cache_inserted": 0} if target == "cache" else {})}
         prepared = [consolidate(r) for r in records]
         ids = [p.source_record_id for p in prepared]
         if len(set(ids)) != len(ids):
@@ -323,7 +398,10 @@ class DWLoader:
                      keys["supplier"][p.dims["supplier"][0]], keys["store"][p.dims["store"][0]],
                      p.time_key, p.quantity, p.revenue, p.sales_mode, p.processing_mode) for p in to_load]
             if rows:
-                self.wh.insert_facts(rows)
+                if target == "cache":
+                    self.wh.insert_facts(rows, CACHE_TABLE)
+                else:
+                    self.wh.insert_facts(rows)
             self.wh.commit()
         except Exception as e:
             self.wh.rollback()
@@ -336,12 +414,33 @@ class DWLoader:
             self.cache[dim].update(pending[dim])
         self.time_cache |= pending_time
         self.totals["batches"] += 1
-        self.totals["facts_inserted"] += len(rows)
+        self.totals["cache_inserted" if target == "cache" else "facts_inserted"] += len(rows)
         self.totals["already_loaded"] += len(prepared) - len(to_load)
         for d, n in inserted.items():
             self.totals["dimension_rows_inserted"][d] += n
-        return {"facts_inserted": len(rows), "already_loaded": len(prepared) - len(to_load),
-                "dimension_rows_inserted": inserted}
+        result = {"facts_inserted": 0 if target == "cache" else len(rows),
+                  "already_loaded": len(prepared) - len(to_load),
+                  "dimension_rows_inserted": inserted}
+        if target == "cache":                       # the fact path returns exactly what it always returned
+            result["cache_inserted"] = len(rows)
+        return result
+
+    # ------------------------------------------------------------ Section 16 bonus
+    def flush_cache(self, batch=FLUSH_BATCH):
+        """Copy up to `batch` cached Live rows into Fact_Sales and delete them, atomically."""
+        try:
+            selected, copied, deleted = self.wh.flush_live_cache(batch)
+        except Exception as e:
+            raise LoadError(f"Live_Cache flush rolled back: {e}") from e
+        self.totals["cache_flushed"] += copied
+        self.totals["cache_deleted"] += deleted
+        return {"selected": selected, "copied": copied, "deleted": deleted}
+
+    def cache_pending(self):
+        return self.wh.count(CACHE_TABLE)
+
+    def fact_count(self):
+        return self.wh.count("Fact_Sales")
 
     def log_unmatched(self, records):
         """Append unmatched records to the CSV log. They are never loaded into Fact_Sales."""

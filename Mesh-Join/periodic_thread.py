@@ -42,6 +42,10 @@ class MySQLStagingSource:
     def next_unreleased_hour(self):
         return self._one("SELECT MIN(release_hour) FROM periodic_sales_data WHERE released = 0")
 
+    def unreleased_count(self):
+        """Periodic rows still waiting in the staging table (not yet released)."""
+        return self._one("SELECT COUNT(*) FROM periodic_sales_data WHERE released = 0")
+
     def released_group_count(self):
         return self._one("SELECT COUNT(DISTINCT release_hour) FROM periodic_sales_data WHERE released = 1")
 

@@ -31,7 +31,9 @@ def test_script_statement_order():
     # every table that is created is also dropped first
     dropped = {k.split()[-1] for k in drops}
     assert set(creates) == dropped
-    assert len(creates) == 10
+    assert len(creates) == 11                 # 6 star + 4 working tables + the Section 16 Live_Cache
+    assert drops.index("DROP TABLE IF EXISTS Live_Cache") < min(
+        drops.index(f"DROP TABLE IF EXISTS {d}") for d in ["Dim_Customer", "Dim_Product", "Dim_Supplier", "Dim_Store", "Dim_Time"])
 
 
 def test_every_statement_is_complete():

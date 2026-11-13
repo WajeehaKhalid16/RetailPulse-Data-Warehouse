@@ -227,8 +227,9 @@ def load_staging(conn, sources, out=print):
 
 
 # ------------------------------------------------------------------ 3. runtime
-def build_runtime(settings, control, online_file, connect):
-    """Each thread gets its own connection. Returns (pipeline, connections)."""
+def build_runtime(settings, control, online_file, connect, live_cache=False):
+    """Each thread gets its own connection. Returns (pipeline, connections).
+    live_cache=True (main.py --live-cache, Section 16 bonus): Live results go through Live_Cache."""
     conns = {}
     try:
         conns["periodic"] = connect(settings)       # PeriodicThread: periodic_sales_data
@@ -238,13 +239,57 @@ def build_runtime(settings, control, online_file, connect):
         join = MeshJoin(buffer,
                         MySQLPartitionReader(conns["reader"], "customer_master_data", cfg.CUSTOMER_MD_COLUMNS),
                         MySQLPartitionReader(conns["reader"], "product_master_data", cfg.PRODUCT_MD_COLUMNS))
-        loader = DWLoader(MySQLWarehouse(conns["loader"]))
-        pipeline = Pipeline(control, buffer, join, loader, MySQLShedStore(conns["loader"]),
-                            MySQLStagingSource(conns["periodic"]), online_file)
+        if live_cache:
+            loader = DWLoader(MySQLWarehouse(conns["loader"], include_cache=True))
+            pipeline = Pipeline(control, buffer, join, loader, MySQLShedStore(conns["loader"], include_cache=True),
+                                MySQLStagingSource(conns["periodic"]), online_file, live_cache=True)
+        else:                                       # unchanged direct-load path
+            loader = DWLoader(MySQLWarehouse(conns["loader"]))
+            pipeline = Pipeline(control, buffer, join, loader, MySQLShedStore(conns["loader"]),
+                                MySQLStagingSource(conns["periodic"]), online_file)
         return pipeline, conns
     except Exception:
         close_all(conns)
         raise
+
+
+def live_cache_statements(script_path=CREATE_SCRIPT):
+    """The CREATE TABLE Live_Cache and its index, taken from create_dw.sql (one definition only)."""
+    with open(script_path, encoding="utf-8") as f:
+        stmts = db.split_sql_script(f.read())
+    out = [s for s in stmts if s.startswith("CREATE TABLE Live_Cache") or s.startswith("CREATE INDEX ix_cache_transaction")]
+    if len(out) != 2:
+        raise PreparationError("create_dw.sql does not contain the Live_Cache definition")
+    return out
+
+
+def ensure_live_cache(settings, connect, confirm=input, out=print):
+    """--live-cache: Live_Cache must exist. If it is missing, create ONLY that table, after the user types
+    the database name. No other table is touched."""
+    conn = connect(settings)
+    try:
+        present = db.fetch_one(conn, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = %s "
+                                     "AND LOWER(TABLE_NAME) = 'live_cache'", (settings["database"],))[0]
+        if present:
+            out(f"Live_Cache present in '{settings['database']}'.")
+            return "present"
+        name = db.fetch_one(conn, "SELECT DATABASE()")[0]
+        name = name.decode() if isinstance(name, (bytes, bytearray)) else name
+        if name != settings["database"]:
+            raise PreparationError(f"connected to {name!r}, expected {settings['database']!r}")
+        answer = confirm(f"--live-cache needs the table Live_Cache, which '{name}' does not have. Type the database "
+                         f"name '{name}' to create ONLY that table (nothing else is changed): ").strip()
+        if answer != name:
+            raise PreparationError("Live_Cache was not created (database name not confirmed)")
+        cur = conn.cursor()
+        for s in live_cache_statements():
+            cur.execute(s)
+        conn.commit()
+        cur.close()
+        out(f"Live_Cache created in '{name}'.")
+        return "created"
+    finally:
+        conn.close()
 
 
 def close_all(conns):
@@ -271,7 +316,9 @@ class Watcher(threading.Thread):
                 self.out(f"\n*** ERROR: {e}\n*** Type quit: accepted records are drained; the rest is recovered at the next start.")
         if not self.all_loaded_said and self.pipeline.all_data_loaded():
             self.all_loaded_said = True
-            self.out("\n*** All online and periodic transactions have been loaded and no shed rows remain. Type quit to close.")
+            extra = " and Live_Cache is empty" if getattr(self.pipeline, "live_cache", False) else ""
+            self.out(f"\n*** All online and periodic transactions have been loaded and no shed rows remain{extra}. "
+                     "Type quit to close.")
 
     def run(self):
         while not self.stop.wait(self.every):
@@ -304,6 +351,10 @@ def final_report(pipeline, shed_totals, out=print):
     if shed_totals is not None:
         out(f"shed in peak {shed_totals['shed_peak']:,} | shed in non-peak {shed_totals['shed_non_peak']:,} | "
             f"recovered {shed_totals['recovered']:,} | still on the shed disk {snap.get('shed_pending', 0):,}")
+    if snap.get("live_cache"):
+        out(f"Live_Cache (Section 16 bonus): cached this run {snap.get('cache_inserted', 0):,} | copied to Fact_Sales "
+            f"{snap.get('cache_flushed', 0):,} | still waiting in Live_Cache {snap.get('cache_pending', 0):,} | "
+            f"facts in Fact_Sales {snap.get('facts_in_dw', 0):,}")
     if errors:
         out("RUN STOPPED WITH ERRORS - not completed:")
         for e in errors:
@@ -311,10 +362,12 @@ def final_report(pipeline, shed_totals, out=print):
         out("Start the program again: loaded facts are skipped and unfinished records are recovered.")
         return 1
     if pipeline.all_data_loaded():
-        out("RUN COMPLETED: all transactions are in the DW and no shed rows remain.")
+        out("RUN COMPLETED: all transactions are in the DW and no shed rows remain"
+            + (" and Live_Cache is empty." if snap.get("live_cache") else "."))
     else:
         out("Program closed before all data was loaded. Start it again to continue "
-            "(already loaded facts are skipped; shed rows stay on disk for non-peak recovery).")
+            "(already loaded facts are skipped; shed rows stay on disk for non-peak recovery"
+            + ("; Live rows stay in Live_Cache until a non-peak period)." if snap.get("live_cache") else ")."))
     return 0
 
 
@@ -334,6 +387,8 @@ def main(argv=None, ask=input, secret=getpass.getpass, out=print, connect=None, 
         out("=" * 70 + "\nPREPARATION (Section 9, step 2)")
         result, _ = prepare_files(paths["excel"], paths["online_file"], confirm=ask, out=out)
         prepare_schema(settings, connect, confirm=ask, out=out)
+        if options.live_cache:
+            ensure_live_cache(settings, connect, confirm=ask, out=out)
         prep = connect(settings)
         try:
             load_staging(prep, staging_sources(result), out=out)
@@ -345,26 +400,42 @@ def main(argv=None, ask=input, secret=getpass.getpass, out=print, connect=None, 
 
     control = RunControl(options.peak, options.non_peak, options.hour_seconds, form="both", speed_mode=options.mode)
     try:
-        pipeline, conns = build_runtime(settings, control, paths["online_file"], connect)
+        runtime_args = (settings, control, paths["online_file"], connect)
+        pipeline, conns = (build_runtime(*runtime_args, live_cache=True) if options.live_cache
+                           else build_runtime(*runtime_args))
     except (db.MySQLError, RuntimeError, OSError, ValueError) as e:
         out(f"STARTUP FAILED: {e}\nNo thread was started.")
         return 1
 
     out("=" * 70 + "\nRUN SETTINGS")
     out(control.startup_text())
-    out("Load into the DW: Live (online) results are inserted directly into Fact_Sales (Section 16 bonus not used).")
+    if options.live_cache:
+        out("Load into the DW (Section 16 bonus, --live-cache): Live (online) results wait in Live_Cache and are "
+            "copied into Fact_Sales during non-peak mode; periodic results load directly into Fact_Sales.")
+    else:
+        out("Load into the DW: Live (online) results are inserted directly into Fact_Sales (Section 16 bonus not used).")
     out(pipeline.restart_summary())
     watcher = Watcher(pipeline, out)
     shed_totals = None
+    status_writer = None
+    if getattr(options, "status_file", None):          # optional monitoring only; off by default
+        from status_writer import StatusWriter, final_state
+        status_writer = StatusWriter(options.status_file, control, pipeline, settings["database"],
+                                     live_cache=options.live_cache)
+        out(f"Monitoring: status written every {status_writer.interval:g} s to {status_writer.path}")
     try:
         pipeline.start()
         watcher.start()
+        if status_writer:
+            status_writer.start()
         out("Threads started: OnlineThread, PeriodicThread, MeshJoinThread.")
         command_loop(control, read_command or ask, out)
         out("Stopping producers, draining MESHJOIN and loading the remaining records ...")
     finally:
         watcher.stop.set()
         pipeline.shutdown()
+        if status_writer:
+            status_writer.finish(final_state(pipeline))
         try:
             shed_totals = MySQLShedStore(conns["loader"]).totals()
         except Exception as e:  # noqa: BLE001

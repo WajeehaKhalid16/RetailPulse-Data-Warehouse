@@ -68,8 +68,9 @@ def record_from_shed_row(row):
 class MySQLShedStore:
     """shed_table access for MeshJoinThread (its own connection). All values are %s parameters."""
 
-    def __init__(self, conn):
+    def __init__(self, conn, include_cache=False):
         self.conn = conn
+        self.include_cache = include_cache   # Section 16 bonus: online ids waiting in Live_Cache count as loaded
 
     def _all(self, sql, params=()):
         cur = self.conn.cursor()
@@ -140,7 +141,10 @@ class MySQLShedStore:
     # ------------------------------------------------------------ restart checks (decision D6)
     def loaded_online_ids(self):
         self.conn.rollback()
-        return {r[0] for r in self._all("SELECT source_record_id FROM Fact_Sales WHERE source_record_id LIKE 'ON-%'")}
+        ids = {r[0] for r in self._all("SELECT source_record_id FROM Fact_Sales WHERE source_record_id LIKE 'ON-%'")}
+        if self.include_cache:
+            ids |= {r[0] for r in self._all("SELECT source_record_id FROM Live_Cache WHERE source_record_id LIKE 'ON-%'")}
+        return ids
 
     def resync_flags(self):
         marked = self._write("UPDATE shed_table s JOIN Fact_Sales f ON f.source_record_id = s.source_record_id "

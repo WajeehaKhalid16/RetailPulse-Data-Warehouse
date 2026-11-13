@@ -26,6 +26,9 @@ DEFAULT_DATABASE = "retail_dw"
 
 STAR_TABLES = ["dim_customer", "dim_product", "dim_supplier", "dim_store", "dim_time", "fact_sales"]
 WORKING_TABLES = ["customer_master_data", "product_master_data", "periodic_sales_data", "shed_table"]
+# Section 16 bonus table: created by create_dw.sql, used only with main.py --live-cache. Databases created
+# before the bonus do not have it; verify checks it only when it is present.
+BONUS_TABLES = ["live_cache"]
 EXPECTED_FKS = {  # fact column -> referenced dimension table
     "customer_key": "dim_customer", "product_key": "dim_product", "supplier_key": "dim_supplier",
     "store_key": "dim_store", "time_key": "dim_time",
@@ -38,6 +41,7 @@ BUSINESS_KEY_COLUMNS = [  # (table, column) that must compare case-sensitively
     ("periodic_sales_data", "transaction_id"), ("periodic_sales_data", "customer_id"),
     ("periodic_sales_data", "product_id"),
     ("shed_table", "transaction_id"), ("shed_table", "customer_id"), ("shed_table", "product_id"),
+    ("live_cache", "source_record_id"), ("live_cache", "transaction_id"),
 ]
 
 
@@ -188,13 +192,19 @@ EXPECTED_COLUMNS = {
     "shed_table": ["shed_id", "source_record_id", "transaction_id", "customer_id", "product_id", "quantity",
                    "unit_price", "event_time", "sales_mode", "processing_mode", "shed_time", "shed_mode",
                    "recovered", "recovered_time"],
+    "live_cache": ["cache_id", "source_record_id", "transaction_id", "customer_key", "product_key", "supplier_key",
+                   "store_key", "time_key", "quantity", "revenue", "sales_mode", "processing_mode", "cached_at"],
 }
 
 
-def verify_columns(conn, db, problems):
-    """Print every column (type, null, key, collation) and compare with the expected list."""
+def verify_columns(conn, db, problems, present=None):
+    """Print every column (type, null, key, collation) and compare with the expected list.
+    A bonus table that is not present is reported and skipped (it is optional)."""
     print("Columns (name, type, nullable, key, collation):")
     for table, expected in EXPECTED_COLUMNS.items():
+        if table in BONUS_TABLES and present is not None and table not in present:
+            print(f"  {table} [not present - Section 16 bonus table, optional]")
+            continue
         rows = fetch_all(conn, """
             SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COALESCE(COLLATION_NAME, '-')
             FROM information_schema.COLUMNS
@@ -206,6 +216,8 @@ def verify_columns(conn, db, problems):
             print(f"      {name:28s} {ctype:20s} null={nullable:3s} key={key or '-':3s} {coll}")
         if actual != expected:
             problems.append(f"{table}: columns {actual} differ from expected {expected}")
+
+
 def verify_schema(settings):
     """Checks tables, primary keys, foreign keys, collations, the view slot, and case sensitivity."""
     conn = connect(settings)
@@ -219,7 +231,7 @@ def verify_schema(settings):
         for t in STAR_TABLES + WORKING_TABLES:
             if t not in tables:
                 problems.append(f"missing table {t}")
-        verify_columns(conn, db, problems)
+        verify_columns(conn, db, problems, tables)
 
         pks = {r[0].lower(): r[1] for r in fetch_all(conn, """
             SELECT TABLE_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY ORDINAL_POSITION)
@@ -244,8 +256,24 @@ def verify_schema(settings):
                                    WHERE TABLE_SCHEMA = %s AND CONSTRAINT_TYPE = 'CHECK'""", (db,))[0]
         print(f"CHECK constraints: {checks}")
 
+        if "live_cache" in tables:
+            cache_fks = {r[0].lower(): r[1].lower() for r in fetch_all(conn, """
+                SELECT COLUMN_NAME, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE
+                WHERE TABLE_SCHEMA = %s AND LOWER(TABLE_NAME) = 'live_cache' AND REFERENCED_TABLE_NAME IS NOT NULL""", (db,))}
+            print("Foreign keys on Live_Cache (Section 16 bonus):")
+            for col, ref in EXPECTED_FKS.items():
+                print(f"  {col:14s} -> {cache_fks.get(col, 'MISSING')}")
+                if cache_fks.get(col) != ref:
+                    problems.append(f"Live_Cache foreign key {col} -> {ref} missing")
+            if "live_cache" not in pks:
+                problems.append("no primary key on live_cache")
+        else:
+            print("Live_Cache (Section 16 bonus): not present - only needed for main.py --live-cache")
+
         print("Business-key collations (must be utf8mb4_bin):")
         for t, c in BUSINESS_KEY_COLUMNS:
+            if t in BONUS_TABLES and t not in tables:
+                continue
             row = fetch_one(conn, """SELECT COLLATION_NAME FROM information_schema.COLUMNS
                                      WHERE TABLE_SCHEMA = %s AND LOWER(TABLE_NAME) = %s AND COLUMN_NAME = %s""", (db, t, c))
             coll = row[0] if row else "MISSING"
